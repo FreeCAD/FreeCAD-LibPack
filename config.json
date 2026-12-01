@@ -1,6 +1,6 @@
 {
     "FreeCAD-version":"26.3.0",
-    "LibPack-version":"3.5.6",
+    "LibPack-version":"3.5.7",
     "content": [
         {
             "name":"libiconv",
@@ -215,7 +215,7 @@
         {
             "name":"opencascade",
             "git-repo":"https://github.com/Open-Cascade-SAS/OCCT",
-            "git-ref":"V8_0_1"
+            "git-ref":"V8_0_2"
         },
         {
             "name":"netgen",
