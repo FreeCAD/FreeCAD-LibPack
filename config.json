@@ -229,7 +229,8 @@
             "git-ref":"gmsh_5_0_0_rc1",
             "patches": [
                 "patches/gmsh-01-windows_stdint.patch",
-                "patches/gmsh-02-netgen-missing-polynomial.patch"
+                "patches/gmsh-02-netgen-missing-polynomial.patch",
+                "patches/gmsh-03-netgen-arm64-msvc-time-counter.patch"
             ],
           "note": "Release candidate from 2026-12-13. The newest stable release, 4.15.2, does not support OCCT 8. Move to the final 5.0.0 tag once it exists."
         },
