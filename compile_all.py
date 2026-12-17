@@ -30,8 +30,6 @@ _DEBUG_BUILD_EXCLUDED_REQUIREMENTS = frozenset(
         # Direct C/C++/Fortran/Rust extensions with no pure-Python distribution.
         "av",
         "cmake",
-        "cog",
-        "ifcopenshell",
         "shapely",
     )
 )
@@ -65,7 +63,6 @@ _DEBUG_BUILD_REQUIRED_TOOLING = (
 _DEBUG_BUILD_FROM_SOURCE = (
     "regex",
     "PyYAML",
-    "httptools",
     "debugpy",
     "numpy",
     "scipy",
@@ -73,13 +70,11 @@ _DEBUG_BUILD_FROM_SOURCE = (
     "kiwisolver",
     "pillow",
     "matplotlib",
-    "pydantic_core",
-    "watchfiles",
     "lxml",
-    # Force pure-Python mypy; its release wheels are mypyc-compiled and will not load under
-    # python_d. Keep the pin at 1.18.2, because 1.19.0 added a hard dependency on librt and
-    # 2.x additionally requires ast-serialize, neither of which ships a pure-Python wheel.
+    # mypy's release wheels are mypyc-compiled; its sdist installs as pure Python.
     "mypy",
+    "librt",
+    "ast-serialize",
 )
 
 # Sitecustomize shim installed at <libpack>/bin/Lib/site-packages/sitecustomize.py for
@@ -160,9 +155,50 @@ if sysconfig.get_config_var("Py_DEBUG"):
 
 def _requirement_package_name(spec: str) -> str:
     """Extract the lowercased package name from a pip requirement specifier such as
-    'numpy==2.4.4' or 'shapely==2.1.2; platform_machine != "ARM64"'."""
+    'numpy==2.5.5' or 'av==19.0.2; platform_machine != "ARM64"'."""
     match = re.match(r"\s*([A-Za-z0-9_.-]+)", spec)
     return match.group(1).lower() if match else ""
+
+
+def _pinned_version(requirements, package: str) -> Optional[str]:
+    """Return the exact version that requirements pins for package, or None if it is not
+    pinned with '=='."""
+    for spec in requirements:
+        if _requirement_package_name(spec) == package.lower():
+            match = re.search(r"==\s*([^\s;]+)", spec)
+            if match:
+                return match.group(1)
+    return None
+
+
+def _normalized_post_release(version: str) -> str:
+    """Return version with any post-release suffix in its canonical form, so that '0.9.0post1'
+    becomes '0.9.0.post1'."""
+    return re.sub(r"(?<=\d)post(?=\d)", ".post", version.strip())
+
+
+def _replace_in_file(path: str, old: str, new: str) -> None:
+    """Replace the only occurrence of old in the file at path, or raise ValueError."""
+    with open(path, encoding="utf-8") as f:
+        contents = f.read()
+    if contents.count(old) != 1:
+        raise ValueError(f"Expected exactly one occurrence of {old!r} in {path}")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(contents.replace(old, new))
+
+
+def _remove_duplicate_dlls(directory: str, provided_by: str) -> List[str]:
+    """Delete each DLL in directory that also exists by name in provided_by. Returns the names
+    of the deleted files."""
+    provided = {name.lower() for name in os.listdir(provided_by)}
+    duplicates = [
+        name
+        for name in sorted(os.listdir(directory))
+        if name.lower().endswith(".dll") and name.lower() in provided
+    ]
+    for name in duplicates:
+        os.remove(os.path.join(directory, name))
+    return duplicates
 
 
 class BuildMode(Enum):
@@ -686,6 +722,7 @@ class Compiler:
             #   python.exe
             #   python.pdb
             #   python3.dll
+            #   python3t.dll
             #   python3xx.dll
             #   python3xx.pdb
             #   python3xx_d.dll
@@ -730,7 +767,13 @@ class Compiler:
             # Construct the list of files we expect to exist that need to be placed in the toplevel directory, or in
             # libs:
             move_to_bin = ["vcruntime"]
-            for base in ["python", f"python{major}", f"python{major}{minor}", "pythonw"]:
+            for base in [
+                "python",
+                f"python{major}",
+                f"python{major}t",
+                f"python{major}{minor}",
+                "pythonw",
+            ]:
                 final = base
                 if self.mode == BuildMode.DEBUG:
                     final += "_d"
@@ -864,7 +907,6 @@ class Compiler:
         if self.mode != BuildMode.DEBUG:
             return
         aliases = (
-            ("lib/zd.lib", "lib/zlib.lib"),
             ("lib/libpng16d.lib", "lib/libpng16.lib"),
             ("lib/libxml2d.lib", "lib/libxml2.lib"),
             ("lib/libxsltd.lib", "lib/libxslt.lib"),
@@ -1031,10 +1073,12 @@ class Compiler:
             env.pop("PYCHARM_HOSTED", None)
             # kiwisolver's pyproject.toml declares dynamic version via setuptools_scm,
             # which falls back to "0.0.0" outside a git checkout. Pip's metadata
-            # consistency check then rejects the sdist (requested 1.5.0, got 0.0.0).
+            # consistency check then rejects the sdist (requested version vs 0.0.0).
             # The setuptools_scm-native override is package-scoped by name suffix,
             # so it does not affect any other setuptools_scm packages we install.
-            env["SETUPTOOLS_SCM_PRETEND_VERSION_FOR_KIWISOLVER"] = "1.5.0"
+            kiwisolver_version = _pinned_version(requirements, "kiwisolver")
+            if kiwisolver_version:
+                env["SETUPTOOLS_SCM_PRETEND_VERSION_FOR_KIWISOLVER"] = kiwisolver_version
             # lxml on Windows defaults to STATIC_DEPS=true, which downloads
             # libxml2/libxslt sources and bundles them statically. We provide both
             # as LibPack packages with pkg-config files (libxml-2.0.pc, libxslt.pc).
@@ -1090,12 +1134,18 @@ class Compiler:
             env["CMAKE_PREFIX_PATH"] = (
                 self.install_dir + os.pathsep + env.get("CMAKE_PREFIX_PATH", "")
             )
+            # ast-serialize defaults to the stable ABI, which links python3t.dll. That DLL does
+            # not exist in a Debug build, so build against the version-specific ABI instead.
+            env["MATURIN_PEP517_ARGS"] = "--no-default-features"
+            # matplotlib releases Python objects in static destructors, after the interpreter
+            # has finalized, and pybind11's Debug-only GIL check aborts the process when it does.
+            cl_options = ["/DPYBIND11_NO_ASSERT_GIL_HELD_INCREF_DECREF"]
             if platform.machine() == "ARM64":
                 # MSVC's ARM64 linker mitigates Cortex-A53 erratum #843419 by inserting
                 # padding NOPs, which only works when each function lives in its own
                 # COMDAT. /Gy enables that layout. Release builds get /Gy implicitly.
-                existing_cl = env.get("CL", "").strip()
-                env["CL"] = ("/Gy " + existing_cl).strip() if existing_cl else "/Gy"
+                cl_options.append("/Gy")
+            env["CL"] = " ".join([*cl_options, env.get("CL", "")]).strip()
             call_args = [*self.init_script, "&", *pip_args]
         elif sys.platform.startswith("win32"):
             # Packages without a matching wheel compile from sdist in Release too, and setuptools
@@ -1171,10 +1221,8 @@ class Compiler:
 
         # Qt needs access to zlib and libpng, and assumes they are installed at the system level. We want to
         # use the LibPack versions. The easiest thing to do is just copy the DLLs:
-        if self.mode == BuildMode.DEBUG:
-            files = ["zd.dll", "libpng16d.dll"]
-        else:
-            files = ["z.dll", "libpng16.dll"]
+        libpng = "libpng16d" if self.mode == BuildMode.DEBUG else "libpng16"
+        files = [self._zlib_base_name() + ".dll", libpng + ".dll"]
         source = os.path.join(self.install_dir, "bin")
         destination = os.path.join(build_dir, "qtbase", "bin")
         os.makedirs(destination, exist_ok=True)
@@ -1199,7 +1247,7 @@ class Compiler:
         ]
         if self.mode == BuildMode.DEBUG:
             init_command.append("-debug")
-        # Qt 6.11 has no bundled zstd, so WrapZSTD must locate the LibPack's own copy via its
+        # Qt 6.11 and later have no bundled zstd, so WrapZSTD must locate the LibPack's own copy via its
         # installed CMake config package. Point find_package(zstd CONFIG) directly at it.
         # Requesting -feature-zstd above turns a missing zstd into a hard configure error rather
         # than a silently disabled feature that would leave rcc unable to handle zstd resources.
@@ -1233,11 +1281,6 @@ class Compiler:
             "-D BOOST_ENABLE_PYTHON=ON",
             "-D BOOST_LOCALE_ENABLE_ICU=OFF",
         ]
-        if platform.machine() == "ARM64" and sys.platform == "win32":
-            print(
-                "  (NOTE: For Windows-on-ARM, Boost is being configured to use Windows Fibers in boost::context)"
-            )
-            extra_args.append("-D BOOST_CONTEXT_IMPLEMENTATION=winfib")
         self._build_standard_cmake(extra_args)
         self._configure_boost_version()
 
@@ -1298,7 +1341,7 @@ class Compiler:
             exit(e.returncode)
 
     def _prepend_runtime_dirs_to_path(self) -> None:
-        """Make the LibPack's just-installed runtime DLLs (z.dll/zd.dll,
+        """Make the LibPack's just-installed runtime DLLs (libz.dll/libzd.dll,
         libpng16/libpng16d, and similar) discoverable by freshly-built tools that the
         build invokes as subprocesses (Qt's rcc.exe, moc.exe, qlalr.exe are the first
         instances). In Debug mode also add the MSVC and Universal CRT debug-only
@@ -1474,20 +1517,16 @@ class Compiler:
                 print("  Not rebuilding zlib, it is already in the LibPack")
                 return
         self._build_standard_cmake()
-        # Qt really wants to find these under an alternate name, so just make copies...
-        name_mapping = [
-            (os.path.join("lib", "z.lib"), os.path.join("lib", "zlib.lib")),
-            (os.path.join("bin", "z.dll"), os.path.join("bin", "zlib.dll")),
-            (os.path.join("lib", "z.lib"), os.path.join("lib", "zlib1.lib")),
-            (os.path.join("bin", "z.dll"), os.path.join("bin", "zlib1.dll")),
-        ]
-        for name1, name2 in name_mapping:
-            full_name1 = os.path.join(self.install_dir, name1)
-            full_name2 = os.path.join(self.install_dir, name2)
-            if os.path.exists(full_name1) and not os.path.exists(full_name2):
-                shutil.copy(full_name1, full_name2)
-            elif os.path.exists(full_name2) and not os.path.exists(full_name1):
-                shutil.copy(full_name2, full_name1)
+        # CMake's FindZLIB, which Qt and several other packages use, does not search for zlib's
+        # MSVC output name (libz), so provide copies under names it does search for.
+        base = self._zlib_base_name()
+        for directory, extension in (("lib", ".lib"), ("bin", ".dll")):
+            source = os.path.join(self.install_dir, directory, base + extension)
+            for alias in ("zlib", "zlib1"):
+                shutil.copy(source, os.path.join(self.install_dir, directory, alias + extension))
+
+    def _zlib_base_name(self) -> str:
+        return "libzd" if self.mode == BuildMode.DEBUG else "libz"
 
     def build_bzip2(self, _=None):
         """The version of BZip2 in widespread use (1.0.8, the most recent official release) do not yet use cMake"""
@@ -1598,6 +1637,8 @@ class Compiler:
         env["CLANG_INSTALL_DIR"] = self.install_dir
         env["VULKAN_SDK"] = "None"
         if sys.platform.startswith("win32"):
+            # The unity build of QtCore exceeds the default COFF section limit in Debug (C1128).
+            env["CL"] = f"/bigobj {env.get('CL', '')}".strip()
             ssl = "--openssl=" + os.path.join(self.install_dir, "bin", "DLLs")
             python_libs = os.path.join(self.install_dir, "bin", "libs")
             init_call = "call " + subprocess.list2cmdline(self.init_script)
@@ -1678,12 +1719,7 @@ class Compiler:
             if os.path.exists(os.path.join(self.install_dir, "include", "zstd.h")):
                 print("  Not rebuilding zstd, it is already in the LibPack")
                 return
-        # Zstandard's CMake project lives in the build/cmake subdirectory of the repository
-        # rather than at its root, so descend into it before running the standard CMake build.
-        os.chdir(os.path.join("build", "cmake"))
         extra_args = [
-            "-D ZSTD_BUILD_SHARED=ON",
-            "-D ZSTD_BUILD_STATIC=ON",
             "-D ZSTD_BUILD_PROGRAMS=OFF",
             "-D ZSTD_BUILD_TESTS=OFF",
         ]
@@ -1896,11 +1932,7 @@ class Compiler:
                 if not os.path.isdir(src):
                     continue
                 for entry in os.listdir(src):
-                    src_path = os.path.join(src, entry)
-                    dst_path = os.path.join(dst, entry)
-                    if os.path.exists(dst_path):
-                        continue
-                    shutil.copy2(src_path, dst_path)
+                    shutil.copy2(os.path.join(src, entry), os.path.join(dst, entry))
                 shutil.rmtree(src, onerror=remove_readonly)
             # OCCT's per-config Targets files reference the original bind/ and
             # libd/ paths. Rewrite them to point at the merged locations so that
@@ -1994,6 +2026,12 @@ class Compiler:
         self.strict_mode = False
         self._build_standard_cmake(extra_args)
         self.strict_mode = old_strict_mode
+        if sys.platform.startswith("win32"):
+            # medfile installs its DLL into lib, where gmsh.exe in bin cannot find it.
+            shutil.copy(
+                os.path.join(self.install_dir, "lib", "medC.dll"),
+                os.path.join(self.install_dir, "bin"),
+            )
 
     def build_gmsh(self, _: None):
         if self.skip_existing:
@@ -2213,30 +2251,48 @@ class Compiler:
         self._build_standard_cmake(extra_args)
 
     def build_ifcopenshell(self, _=None):
-        """In Release mode: x64 Windows installs from PyPI; ARM64 Windows extracts a
-        prebuilt zip from builds.ifcopenshell.org into site-packages.
-
-        In Debug mode: neither PyPI wheel nor S3 prebuilt has cp3XXd ABI artifacts, so
-        we source-build from the upstream GitHub repo using LibPack Boost, OpenCASCADE,
-        libxml2, and HDF5."""
+        """Build the IfcOpenShell Python package against the LibPack's own OpenCASCADE, and
+        install it without copies of any DLL that the LibPack already provides."""
         if self.mode == BuildMode.DEBUG:
-            return self._build_ifcopenshell_debug()
-        if platform.machine() != "ARM64" or sys.platform != "win32":
+            print("  Skipping ifcopenshell in Debug mode")
             return
         site_packages = os.path.join(self.install_dir, "bin", "Lib", "site-packages")
-        target = os.path.join(site_packages, "ifcopenshell")
-        if self.skip_existing and os.path.exists(target):
-            print("  Not reinstalling ifcopenshell, it is already in the LibPack")
+        if self.skip_existing and os.path.exists(os.path.join(site_packages, "ifcopenshell")):
+            print("  Not rebuilding ifcopenshell, it is already in the LibPack")
             return
-        source = os.path.join(os.getcwd(), "ifcopenshell")
-        if not os.path.exists(source):
-            print(f"ERROR: extracted ifcopenshell directory not found at {source}")
-            exit(1)
-        os.makedirs(site_packages, exist_ok=True)
-        if os.path.exists(target):
-            shutil.rmtree(target, onerror=remove_readonly)
-        shutil.copytree(source, target)
+        source_dir = os.getcwd()
+        staging_dir = os.path.join(source_dir, "python-package")
+        if os.path.exists(staging_dir):
+            shutil.rmtree(staging_dir, onerror=remove_readonly)
+        extra_args = [
+            f"-D CMAKE_PREFIX_PATH={pathlib.Path(self.install_dir).as_posix()}",
+            f"-D CMAKE_INSTALL_PREFIX={pathlib.Path(source_dir, 'install').as_posix()}",
+            f"-D PYTHON_MODULE_INSTALL_DIR={pathlib.Path(staging_dir).as_posix()}",
+            "-D CREATE_BUNDLE=ON",
+            "-D BUILD_ONLY_COMMON_SCHEMAS=ON",
+            "-D BUILD_CONVERT=OFF",
+            "-D BUILD_GEOMSERVER=OFF",
+            "-D WITH_CGAL=OFF",
+            "-D COLLADA_SUPPORT=OFF",
+        ]
+        os.chdir("cmake")
+        self._build_standard_cmake(extra_args)
+        os.chdir(source_dir)
 
-    def _build_ifcopenshell_debug(self):
-        """Not built in Debug for LibPack 3.5: IfcOpenShell 0.8.5 does not compile against OCCT 8."""
-        print("  Skipping ifcopenshell in Debug mode: not yet OCCT 8 compatible upstream.")
+        package_dir = os.path.join(staging_dir, "ifcopenshell")
+        _remove_duplicate_dlls(package_dir, os.path.join(self.install_dir, "bin"))
+        shutil.copy(os.path.join("src", "ifcopenshell-python", "pyproject.toml"), staging_dir)
+        shutil.copy("README.md", staging_dir)
+        with open("VERSION", encoding="utf-8") as f:
+            version = _normalized_post_release(f.read())
+        for path in (
+            os.path.join(staging_dir, "pyproject.toml"),
+            os.path.join(package_dir, "__init__.py"),
+        ):
+            _replace_in_file(path, 'version = "0.0.0"', f'version = "{version}"')
+        # _run_pip_install overlays any existing installation instead of replacing it.
+        for installed in pathlib.Path(site_packages).glob("ifcopenshell*"):
+            shutil.rmtree(installed, onerror=remove_readonly)
+        self._run_pip_install(
+            [staging_dir], no_build_isolation=True, no_binary_packages=(), no_deps=True
+        )

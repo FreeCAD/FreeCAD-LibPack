@@ -1,0 +1,10 @@
+@@@ src/plugin/plugin.cpp @@@
+@@ -9794,32 +9794,44 @@
+ uto load_mode = 
++static_cast%3C
+ boost::dll::load
+@@ -9841,37 +9841,82 @@
+ de::
+-load_with_altered_search_path
++type%3E(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS %7C LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR)
+ ;%0A#e

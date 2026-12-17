@@ -34,7 +34,7 @@ Before writing anything, decide how the dependency will be delivered. This choic
 - A pure pip package is published to PyPI with wheels for the platforms you need. This is the lowest effort option and does not require a `build_<name>` method.
 - A source build from git is cloned with git and compiled locally with the MSVC toolchain. This requires a `build_<name>` method.
 - A prebuilt download is fetched as a compressed archive from a URL and unpacked. This still requires a `build_<name>` method, although that method is usually only an extract-and-copy step.
-- A hybrid declares both a `git-repo` and a `url-*`. The source is cloned and built in Debug mode, while the prebuilt artifact is downloaded in Release mode. The `ifcopenshell` entry is the worked example of this.
+- A hybrid declares both a `git-repo` and a `url-*`. The source is cloned and built in Debug mode, while the prebuilt artifact is downloaded in Release mode. No entry currently uses this.
 
 Prefer pip when wheels exist for all required platforms, because it is by far the least work to maintain. Prefer a source build for everything else, when possible. Fall back to prebuilt download when upstream publishes reliable binaries but the source is impractical to build here (the Fortran-based `calculix` is an example).
 
@@ -43,12 +43,12 @@ Prefer pip when wheels exist for all required platforms, because it is by far th
 If the dependency is a pure pip package, the entire change is to add one line to the `requirements` array inside the `python` entry of `config.json`. Pin the exact version with `==`, and keep the list alphabetized to match the surrounding entries.
 
 ```python
-"shapely==2.1.2; platform_machine != \"ARM64\"",
+"examplepkg==1.0.0; platform_machine != \"ARM64\"",
 ```
 
 The trailing portion after the semicolon is a standard pip environment marker. The example above installs the package on every platform except ARM64, which is useful when no ARM64 wheel exists. There is no `build_<name>` method to write. After Python itself is built, the script installs the entire requirements list automatically.
 
-A few platform notes are worth considering. On ARM64, PyPI does not publish wheels for every package. Where a wheel is missing but a source distribution can be compiled with the MSVC ARM64 toolchain, pip builds it automatically from the sdist; `definitions`, `httptools`, and `sets` are handled this way. Where neither a wheel nor a workable source build exists, the package is omitted from the ARM64 LibPack entirely, which is the current situation for `shapely`. Any FreeCAD feature depending on an omitted package is unavailable on that architecture until upstream publishes a wheel.
+A few platform notes are worth considering. On ARM64, PyPI does not publish wheels for every package. Where a wheel is missing but a source distribution can be compiled with the MSVC ARM64 toolchain, pip builds it automatically from the sdist; `definitions` and `sets` are handled this way. Where neither a wheel nor a workable source build exists, the package must be omitted from the ARM64 LibPack with an environment marker like the one above. Any FreeCAD feature depending on an omitted package is unavailable on that architecture until upstream publishes a wheel.
 
 ## Step 3: The source-build or download path
 
@@ -186,5 +186,5 @@ The existing build methods are the best reference. Good starting points, by patt
 - A non-CMake build driven by nmake: `build_bzip2`.
 - Discovery of a version-stamped install path: `build_coin` and `build_boost`.
 - A prebuilt archive that is downloaded and extracted: `build_libclang`, `build_calculix`.
-- A hybrid that builds from source in Debug and downloads a prebuilt artifact in Release: `build_ifcopenshell`.
+- A Python package built from source against the LibPack's own libraries and then installed with pip: `build_ifcopenshell`.
 - A pure pip package: any line in the `requirements` list of the `python` entry.
