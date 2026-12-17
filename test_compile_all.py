@@ -3,6 +3,7 @@
 # SPDX-FileNotice: Part of the FreeCAD project.
 
 import os
+import tempfile
 import unittest
 from unittest.mock import MagicMock, patch, mock_open
 
@@ -151,6 +152,55 @@ class TestCompileAll(unittest.TestCase):
             data += f"@@@ {filename}{i} @@@\n{patch_data}"
         patches = compile_all.split_patch_data(data)
         self.assertEqual(expected_number, len(patches))
+
+
+class TestNormalizedPostRelease(unittest.TestCase):
+
+    def test_separator_is_inserted_before_post_suffix(self):
+        self.assertEqual(compile_all._normalized_post_release("0.9.0post1\n"), "0.9.0.post1")
+
+    def test_canonical_versions_are_unchanged(self):
+        for version in ("0.9.0", "0.9.0.post1"):
+            with self.subTest(version=version):
+                self.assertEqual(compile_all._normalized_post_release(version), version)
+
+
+class TestReplaceInFile(unittest.TestCase):
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.path = os.path.join(self.temp_dir.name, "file.txt")
+
+    def _write(self, contents: str) -> None:
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write(contents)
+
+    def test_single_occurrence_is_replaced(self):
+        self._write('version = "0.0.0"\n')
+        compile_all._replace_in_file(self.path, "0.0.0", "1.2.3")
+        with open(self.path, encoding="utf-8") as f:
+            self.assertEqual(f.read(), 'version = "1.2.3"\n')
+
+    def test_missing_or_repeated_text_is_an_error(self):
+        for contents in ("nothing", "0.0.0 0.0.0"):
+            with self.subTest(contents=contents):
+                self._write(contents)
+                with self.assertRaises(ValueError):
+                    compile_all._replace_in_file(self.path, "0.0.0", "1.2.3")
+
+
+class TestRemoveDuplicateDlls(unittest.TestCase):
+
+    def test_only_dlls_provided_elsewhere_are_removed(self):
+        with tempfile.TemporaryDirectory() as package, tempfile.TemporaryDirectory() as provider:
+            for name in ("TKernel.dll", "plugin.dll", "shared.py"):
+                open(os.path.join(package, name), "w").close()
+            for name in ("tkernel.DLL", "shared.py"):
+                open(os.path.join(provider, name), "w").close()
+            removed = compile_all._remove_duplicate_dlls(package, provider)
+            self.assertEqual(removed, ["TKernel.dll"])
+            self.assertEqual(sorted(os.listdir(package)), ["plugin.dll", "shared.py"])
 
 
 class TestPatchSingleFile(unittest.TestCase):
