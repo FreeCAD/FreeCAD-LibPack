@@ -28,6 +28,10 @@ _REDISTRIBUTABLE_RUNTIME_RE = re.compile(
     r"(concrt|msvcp|ucrtbase|vccorlib|vcomp|vcruntime)", re.IGNORECASE
 )
 _LOCALLY_COMPILED_SITE_PACKAGES = {"opencamlib", "PySide6", "shiboken6", "vtkmodules"}
+_CPYTHON_PREBUILT_EXTERNAL_RE = re.compile(
+    r"(libcrypto-\d+|libssl-\d+)(-arm64|-x64)?\.dll|libffi-\d+\.dll|tcl\d+(tk\d+)?\.dll",
+    re.IGNORECASE,
+)
 
 
 def delete_extraneous_files(base_path: str) -> None:
@@ -544,6 +548,8 @@ def _may_be_upstream_binary(relative_path: str) -> bool:
     parts = relative_path.replace("\\", "/").split("/")
     if parts[:2] == ["bin", "Scripts"]:
         return True
+    if parts[:2] == ["bin", "DLLs"] and _CPYTHON_PREBUILT_EXTERNAL_RE.fullmatch(parts[-1]):
+        return True
     if "site-packages" not in parts:
         return False
     top_level = parts[parts.index("site-packages") + 1]
@@ -554,9 +560,10 @@ def find_binaries_newer_than(base_path: str, tools_version: str) -> Tuple[List[s
     """Find PE binaries linked with tools newer than tools_version, such as '14.44.35207'.
 
     Returns (violations, unverified) as paths relative to base_path. Violations are binaries
-    this build compiled. Unverified binaries sit where pip installs upstream wheels, whose
-    toolchain the LibPack does not control. Microsoft's redistributable runtime DLLs are
-    skipped because they are copied in rather than compiled."""
+    this build compiled. Unverified binaries sit where pip installs upstream wheels, or are the
+    OpenSSL, libffi, and Tcl/Tk DLLs that CPython's build copies into bin/DLLs from python.org's
+    prebuilt externals; the LibPack does not control the toolchain of either. Microsoft's
+    redistributable runtime DLLs are skipped because they are copied in rather than compiled."""
     limit = tuple(int(part) for part in tools_version.split(".")[:2])
     violations: List[str] = []
     unverified: List[str] = []
