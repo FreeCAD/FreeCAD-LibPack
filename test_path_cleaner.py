@@ -770,6 +770,22 @@ class TestFindBinariesNewerThan(unittest.TestCase):
         self.assertEqual(violations, [])
         self.assertEqual(len(unverified), 2)
 
+    def test_cpython_prebuilt_externals_are_only_unverified(self):
+        self._write_pe("bin/DLLs/libcrypto-3-arm64.dll", 52)
+        self._write_pe("bin/DLLs/libssl-3.dll", 52)
+        self._write_pe("bin/DLLs/tcl90.dll", 52)
+        self._write_pe("bin/DLLs/tcl9tk90.dll", 52)
+        violations, unverified = path_cleaner.find_binaries_newer_than(self.base_dir, "14.44.35207")
+        self.assertEqual(violations, [])
+        self.assertEqual(len(unverified), 4)
+
+    def test_cpython_extension_modules_and_local_tcl_are_violations(self):
+        self._write_pe("bin/DLLs/_ssl.pyd", 52)
+        self._write_pe("bin/tcl90.dll", 52)
+        violations, unverified = path_cleaner.find_binaries_newer_than(self.base_dir, "14.44.35207")
+        self.assertEqual(len(violations), 2)
+        self.assertEqual(unverified, [])
+
     def test_redistributable_runtime_is_skipped(self):
         self._write_pe("bin/vcruntime140.dll", 50)
         self.assertEqual(
