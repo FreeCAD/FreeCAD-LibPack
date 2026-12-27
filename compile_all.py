@@ -44,7 +44,8 @@ _DEBUG_BUILD_REQUIRED_TOOLING = (
     "setuptools",
     "wheel",
     "meson-python",
-    "meson",
+    # Meson 1.13 prefers a python3.exe on PATH over the interpreter that meson-python specifies.
+    "meson==1.12.1",
     "ninja",
     "pyproject-metadata",
     "cppy",
@@ -1850,6 +1851,13 @@ class Compiler:
                 return
             shutil.rmtree(os.path.join(self.install_dir, "include", "rapidjson"))
         shutil.copytree("include", os.path.join(self.install_dir, "include"), dirs_exist_ok=True)
+
+    def build_nlohmann_json(self, _=None):
+        if self.skip_existing:
+            if os.path.exists(os.path.join(self.install_dir, "include", "nlohmann")):
+                print("  Not rebuilding nlohmann_json, it is already in the LibPack")
+                return
+        self._build_standard_cmake(["-D JSON_BuildTests=OFF"])
 
     def _get_vtk_include_path(self) -> str:
         """
